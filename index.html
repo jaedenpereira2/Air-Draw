@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>AirDraw — Draw in the air with your hand</title>
+  <style>
+    :root{--bg:#0f1724;--card:#0b1220;--accent:#06b6d4;--muted:#9aa6b2}
+    html,body{height:100%;margin:0;background:linear-gradient(180deg,var(--bg),#071024);color:#e6eef6;font-family:Inter,system-ui,Segoe UI,Roboto,'Helvetica Neue',Arial}
+    .app{max-width:1100px;margin:18px auto;padding:14px}
+    .top{display:flex;gap:12px;align-items:center}
+    .card{background:rgba(255,255,255,0.03);padding:12px;border-radius:12px;box-shadow:0 6px 20px rgba(2,6,23,0.6)}
+    .viewer{position:relative;width:960px;max-width:100%;height:720px;border-radius:10px;overflow:hidden}
+    video,canvas{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:cover}
+    .controls{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+    .controls > *{padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.06);background:transparent;color:inherit}
+    label{font-size:13px;color:var(--muted)}
+    .help{margin-left:12px;color:var(--muted);font-size:13px}
+    .status{margin-left:auto;color:var(--muted)}
+    .small{font-size:13px;padding:6px 8px}
+    .footer{margin-top:12px;color:var(--muted);font-size:13px}
+    .btn{cursor:pointer}
+    .toolbar{display:flex;gap:6px;align-items:center}
+    @media (max-width:720px){.viewer{height:60vh}}
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="top">
+      <h2 style="margin:0">AirDraw — draw in the air with hand gestures</h2>
+      <div class="help">Use your webcam. Pinch (thumb + index) to draw. Open in desktop browser.</div>
+      <div class="status">Status: <span id="status">idle</span></div>
+    </div>
+
+    <div class="card" style="margin-top:12px">
+      <div class="viewer" id="viewer">
+        <video id="video" autoplay playsinline muted></video>
+        <canvas id="output"></canvas> <!-- for annotation if needed -->
+        <canvas id="draw"></canvas>   <!-- drawing canvas -->
+      </div>
+
+      <div class="controls">
+        <div class="toolbar">
+          <label>Color</label>
+          <input id="color" type="color" value="#f43f5e">
+        </div>
+
+        <div class="toolbar">
+          <label>Brush</label>
+          <input id="size" type="range" min="2" max="80" value="8">
+        </div>
+
+        <div class="toolbar">
+          <label>Smooth</label>
+          <input id="smooth" type="range" min="0" max="0.95" step="0.05" value="0.6">
+        </div>
+
+        <button id="clear" class="btn small">Clear</button>
+        <button id="save" class="btn small">Save PNG</button>
+        <button id="toggleMirror" class="btn small">Mirror: On</button>
+        <button id="toggleCamera" class="btn small">Stop Camera</button>
+
+        <div style="margin-left:auto;display:flex;gap:8px;align-items:center">
+          <div style="font-size:13px;color:var(--muted)">Gesture: <span id="gesture">—</span></div>
+          <div style="font-size:13px;color:var(--muted)">FPS: <span id="fps">0</span></div>
+        </div>
+      </div>
+
+      <div class="footer">How to use: allow webcam, hold your hand in view. Pinch (bring thumb &amp; index together) to draw. Use color/brush/smooth controls. Works best in good light.</div>
+    </div>
+  </div>
+
+  <!-- MediaPipe Hands (JS) and Camera utils from CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+
+  <script>
+    // Elements
+    const video = document.getElementById('video');
+    const output = document.getElementById('output');
+    const drawCanvas = document.getElementById('draw');
+    const ctx = output.getContext('2d');
+    const dctx = drawCanvas.getContext('2d');
+
+    const statusEl = document.getElementById('status');
+    const gestureEl = document.getElementById('gesture');
+    const fpsEl = document.getElementById('fps');
+
+    const colorInput = document.getElementById('color');
+    const sizeInput = document.getElementById('size');
+    const smoothInput = document.getElementById('smooth');
+    const clearBtn = document.getElementById('clear');
+    const saveBtn = document.getElementById('save');
+    const mirrorBtn = document.getElementById('toggleMirror');
+    const camBtn = document.getElementById('toggleCamera');
+
+    let mirror = true;
+    let cameraRunning = false;
+
+    // drawing state
+    let lastPos = null;
+    let smoothing = parseFloat(smoothInput.value);
+    let drawing = false;
+
+    // fps
+    let lastTime = performance.now();
+
+    function resizeCanvases(){
+      const rect = video.getBoundingClientRect();
+      output.width = rect.width * devicePixelRatio;
+      output.height = rect.height * devicePixelRatio;
+      output.style.width = rect.width + 'px';
+      output.style.height = rect.height + 'px';
+
+      drawCanvas.width = rect.width * devicePixelRatio;
+      drawCanvas.height = rect.height * devicePixelRatio;
+      drawCanvas.style.width = rect.width + 'px';
+      drawCanvas.style.height = rect.height + 'px';
+
+      // scale contexts
+      ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);
+      dctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);
+    }
+
+    window.addEventListener('resize', resizeCanvases);
+
+    // set default drawing canvas background transparent and smoothing settings
+    dctx.lineCap = 'round';
+    dctx.lineJoin = 'round';
+
+    // clear
+    clearBtn.onclick = ()=>{
+      dctx.clearRect(0,0,drawCanvas.width,drawCanvas.height);
+    };
+
+    saveBtn.onclick = ()=>{
+      // merge video snapshot and drawing
+      const w = drawCanvas.width / devicePixelRatio;
+      const h = drawCanvas.height / devicePixelRatio;
+      const out = document.createElement('canvas');
+      out.width = w; out.height = h;
+      const octx = out.getContext('2d');
+      // draw video frame
+      octx.drawImage(video, 0, 0, w, h);
+      // draw drawing on top
+      octx.drawImage(drawCanvas, 0, 0, w, h);
+      const a = document.createElement('a');
+      a.href = out.toDataURL('image/png');
+      a.download = 'airdraw.png';
+      a.click();
+    };
+
+    mirrorBtn.onclick = ()=>{
+      mirror = !mirror;
+      mirrorBtn.textContent = 'Mirror: ' + (mirror ? 'On' : 'Off');
+      video.style.transform = mirror ? 'scaleX(-1)' : 'scaleX(1)';
+    };
+
+    camBtn.onclick = ()=>{
+      if(cameraRunning){
+        camera.stop();
+        camBtn.textContent = 'Start Camera';
+        cameraRunning = false;
+      } else {
+        camera.start();
+        camBtn.textContent = 'Stop Camera';
+        cameraRunning = true;
+      }
+    };
+
+    smoothInput.oninput = ()=>{ smoothing = parseFloat(smoothInput.value); };
+
+    // Helpers
+    function lerp(a,b,t){return a + (b-a)*(1-t)}
+    function distance(a,b){const dx=a.x-b.x, dy=a.y-b.y; return Math.sqrt(dx*dx+dy*dy)}
+
+    // MediaPipe Hands setup
+    const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+    hands.setOptions({
+      maxNumHands: 1,
+      modelComplexity: 1,
+      minDetectionConfidence: 0.7,
+      minTrackingConfidence: 0.6
+    });
+
+    hands.onResults(onResults);
+
+    // Camera
+    const camera = new Camera(video, {
+      onFrame: async () => { await hands.send({image: video}); },
+      width: 1280,
+      height: 720
+    });
+
+    // start camera automatically
+    camera.start().then(()=>{
+      cameraRunning = true;
+      statusEl.textContent = 'camera running';
+      // initial sizing
+      requestAnimationFrame(()=>{ resizeCanvases(); });
+    }).catch(err=>{
+      statusEl.textContent = 'camera error — allow camera';
+      console.error(err);
+    });
+
+    function onResults(results){
+      // calculate FPS
+      const now = performance.now();
+      const dt = now - lastTime; lastTime = now;
+      fpsEl.textContent = Math.round(1000/dt);
+
+      // draw video frame to background output (optional: for overlays)
+      ctx.save();
+      ctx.clearRect(0,0,output.width,output.height);
+      // mirrored drawing on video preview
+      if(mirror){
+        ctx.translate(output.width/devicePixelRatio,0); ctx.scale(-1,1);
+        ctx.drawImage(results.image,0,0, output.width/devicePixelRatio, output.height/devicePixelRatio);
+        ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);
+      } else {
+        ctx.drawImage(results.image,0,0, output.width/devicePixelRatio, output.height/devicePixelRatio);
+      }
+      ctx.restore();
+
+      // update markers if needed
+      if(!results.multiHandLandmarks || results.multiHandLandmarks.length===0){
+        gestureEl.textContent = 'no hand';
+        drawing = false;
+        lastPos = null;
+        return;
+      }
+
+      const landmarks = results.multiHandLandmarks[0];
+      // get tip positions (normalized 0..1)
+      const index = landmarks[8];
+      const thumb = landmarks[4];
+      // normalized to canvas coords
+      const w = output.width / devicePixelRatio;
+      const h = output.height / devicePixelRatio;
+      let x = index.x * w;
+      let y = index.y * h;
+
+      if(mirror){ x = w - x; }
+
+      // pinch detection: distance between index tip and thumb tip
+      const tx = (mirror ? (w - thumb.x * w) : thumb.x * w);
+      const ty = thumb.y * h;
+      const pinchDist = Math.hypot(tx - x, ty - y);
+
+      // heuristic threshold (in pixels) scaled with resolution
+      const threshold = Math.max(18, Math.min(60, Math.round(Math.hypot(w,h)*0.02)));
+
+      const isPinching = pinchDist < threshold;
+      gestureEl.textContent = isPinching ? 'pinch (drawing)' : 'open (moving)';
+
+      // smoothing: interpolate toward new point
+      if(!lastPos) lastPos = {x,y};
+      const smoothT = smoothing;
+      const sx = lerp(x, lastPos.x, smoothT);
+      const sy = lerp(y, lastPos.y, smoothT);
+      lastPos = {x: sx, y: sy};
+
+      // draw if pinching
+      if(isPinching){
+        dctx.strokeStyle = colorInput.value;
+        dctx.lineWidth = parseFloat(sizeInput.value);
+        dctx.beginPath();
+        if(!drawing){
+          dctx.moveTo(sx, sy);
+        } else {
+          dctx.moveTo(prevDraw.x, prevDraw.y);
+        }
+        dctx.lineTo(sx, sy);
+        dctx.stroke();
+        drawing = true;
+        prevDraw = {x: sx, y: sy};
+      } else {
+        drawing = false;
+        prevDraw = null;
+      }
+
+      // optional: draw a small cursor on output canvas so you can see the fingertip
+      ctx.beginPath();
+      ctx.fillStyle = 'rgba(255,255,255,0.9)';
+      ctx.arc(x, y, 6, 0, Math.PI*2);
+      ctx.fill();
+
+    }
+
+    // small state for previous draw point
+    let prevDraw = null;
+
+    // initial status
+    statusEl.textContent = 'initializing...';
+
+    // request a sizing update after video play
+    video.addEventListener('loadeddata', ()=>{ resizeCanvases(); statusEl.textContent = 'ready'; });
+
+    // accessibility note: allow keyboard clearing
+    window.addEventListener('keydown', (e)=>{
+      if(e.key === 'c') clearBtn.click();
+      if(e.key === 's') saveBtn.click();
+    });
+
+  </script>
+</body>
+</html>
